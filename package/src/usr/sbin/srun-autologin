@@ -1,0 +1,181 @@
+#!/bin/sh
+
+PORTAL=$(uci -q get srun-autologin.settings.portal)
+[ -z "$PORTAL" ] && PORTAL=10.129.1.1
+
+case "$1" in
+	status)
+		STATE=${SRUN_STATE:-/tmp/srun-autologin/state}
+		updated=""; phase=""; message=""; suplink=""; sip=""; sdev=""
+		smode=""; sac=""; accts=""
+		if [ -f "$STATE" ]; then
+			while IFS='=' read -r k v; do
+				case "$k" in
+					updated) updated=$v ;;
+					phase) phase=$v ;;
+					message) message=$v ;;
+					uplink) suplink=$v ;;
+					uplink_ip) sip=$v ;;
+					dev) sdev=$v ;;
+					portal_mode) smode=$v ;;
+					ac_id) sac=$v ;;
+					acct) accts="${accts}${v}
+" ;;
+				esac
+			done < "$STATE"
+		fi
+
+		echo "== 插件状态 =="
+		if [ -n "$updated" ]; then
+			now=$(date +%s 2>/dev/null || echo 0)
+			age=$((now - updated))
+			[ "$age" -lt 0 ] && age=0
+			stale=""
+			[ "$age" -gt 180 ] && stale="（状态已 ${age} 秒未更新，守护进程可能没在运行）"
+			echo "最近检查: ${age} 秒前${stale}"
+			case "$phase" in
+				online)
+					echo "结论: 已在线${message:+（$message）}"
+					;;
+				waiting_locked)
+					echo "结论: 已锁定的上行暂时断开，插件在等它恢复"
+					echo "原因: 严格模式下短暂掉线先等最多 60 秒，不会立刻切到另一条上行"
+					;;
+				waiting_uplink)
+					echo "结论: 未登录，原因不是设备满，也不是账号密码错误"
+					echo "原因: 没有可用的上行 IPv4"
+					case "$(uci -q get srun-autologin.settings.uplink)" in
+						wan) echo "      有线 WAN 未获取到 IP：检查网线、上级 DHCP 或 WAN 口" ;;
+						wwan) echo "      Wi-Fi STA 未获取到 IP：检查 SSID、频段、BSSID 和信号" ;;
+						*) echo "      自动模式下有线 WAN 和 Wi-Fi STA 都没有 IPv4" ;;
+					esac
+					if [ "$(uci -q get wireless.sta.disabled)" = "1" ]; then
+						echo "提示: Wi-Fi STA 当前被禁用（wireless.sta.disabled=1）；切到 Wi-Fi 上行也不会自动连，需在页面点“保存&应用”重新启用"
+					fi
+					;;
+				all_full)
+					echo "结论: 未登录，原因是账号设备数已满"
+					echo "原因: 所有启用账号都没有空余名额；插件不会挤掉已有设备"
+					;;
+				login_failed)
+					echo "结论: 未登录，原因不是设备满，而是登录请求失败"
+					echo "原因: ${message:-登录失败}"
+					;;
+				count_unknown)
+					echo "结论: 未登录，原因是无法查询账号设备数"
+					echo "原因: ${message:-门户查询失败}"
+					;;
+				discovery_failed)
+					echo "结论: 未登录，原因是无法发现认证门户"
+					echo "原因: ${message:-门户发现失败}"
+					;;
+				starting)
+					echo "结论: 插件刚启动，还没完成第一轮检查"
+					;;
+				logging_in)
+					echo "结论: 正在尝试登录"
+					;;
+				*)
+					echo "结论: ${phase}${message:+（$message）}"
+					;;
+			esac
+			echo "上行: ${suplink:-?}${sip:+ ip=$sip}${sdev:+ dev=$sdev}"
+			if [ -n "$smode" ] && [ "$smode" != "-" ]; then
+				echo "门户: $smode${sac:+ ac_id=$sac}"
+			fi
+			if [ -n "$accts" ]; then
+				echo "账号设备数:"
+				printf '%s' "$accts" | while IFS='|' read -r u c m st d; do
+					[ -n "$u" ] || continue
+					case "$st" in
+						full) tag="已满" ;;
+						trying|ok) tag="有空位" ;;
+						logged_in) tag="已登录" ;;
+						online) tag="已在线" ;;
+						standby) tag="待命（未检查）" ;;
+						failed) tag="登录失败" ;;
+						verify_failed) tag="验证失败" ;;
+						unknown) tag="查询失败" ;;
+						pending) tag="未检查（上行就绪后查询）" ;;
+						*) tag="$st" ;;
+					esac
+					[ "$c" = "?" ] && c="-"
+					echo "  $u  $c/$m  $tag${d:+  $d}"
+				done
+			fi
+		else
+			echo "没有状态文件：插件可能没在运行"
+			echo "启动: /etc/init.d/srun-autologin start"
+		fi
+
+		echo
+		for iface in wan wwan; do
+			echo "== $iface =="
+			ubus call network.interface."$iface" status 2>/dev/null | grep -E '"up"|"proto"|"device"|"address"' | head -8
+		done
+		echo "== uplink =="
+		uci -q get srun-autologin.settings.uplink
+		echo "== portal =="
+		resp=""
+		if [ -n "$sdev" ] && [ "$sdev" != "-" ]; then
+			resp=$(curl -s --max-time 8 --interface "$sdev" "http://$PORTAL/cgi-bin/rad_user_info?callback=cb" 2>/dev/null)
+		fi
+		[ -n "$resp" ] || resp=$(curl -s --max-time 8 "http://$PORTAL/cgi-bin/rad_user_info?callback=cb" 2>/dev/null)
+		if [ -z "$resp" ]; then
+			echo "门户不可达（没有可用上行，或认证服务器暂时无响应）"
+		else
+			perr=$(printf '%s' "$resp" | sed -n 's/.*"error":"\([^"]*\)".*/\1/p')
+			puser=$(printf '%s' "$resp" | sed -n 's/.*"user_name":"\([^"]*\)".*/\1/p')
+			ptotal=$(printf '%s' "$resp" | sed -n 's/.*"online_device_total":"\([0-9]*\)".*/\1/p')
+			[ -n "$ptotal" ] || ptotal=$(printf '%s' "$resp" | sed -n 's/.*"online_device_total":\([0-9]*\).*/\1/p')
+			if [ "$perr" = "ok" ]; then
+				echo "门户状态: 已在线 user=${puser:-?} 在线设备=${ptotal:-?}"
+			elif [ -n "$perr" ]; then
+				echo "门户状态: 未登录（error=$perr）"
+			else
+				echo "门户状态: 返回无法解析"
+			fi
+			echo "$resp"
+		fi
+		echo
+		;;
+	restart)
+		/etc/init.d/srun-autologin restart
+		;;
+	uplink)
+		case "$2" in
+			wan|wwan|auto)
+				uci set srun-autologin.settings.uplink="$2"
+				uci commit srun-autologin
+				/etc/init.d/srun-autologin restart
+				echo "uplink=$2"
+				;;
+			*)
+				echo "usage: $0 uplink {wan|wwan|auto}"
+				;;
+		esac
+		;;
+	strict)
+		case "$2" in
+			0|1)
+				uci set srun-autologin.settings.strict_uplink="$2"
+				uci commit srun-autologin
+				/etc/init.d/srun-autologin restart
+				echo "strict_uplink=$2"
+				;;
+			*)
+				echo "usage: $0 strict {0|1}"
+				;;
+		esac
+		;;
+	sta-apply)
+		/usr/sbin/srun-sta-apply
+		/etc/init.d/srun-autologin restart
+		;;
+	log)
+		logread -e srun-autologin | tail -30
+		;;
+	*)
+		echo "usage: $0 {status|restart|uplink wan|wwan|auto|strict 0|1|sta-apply|log}"
+		;;
+esac

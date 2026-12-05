@@ -1,0 +1,276 @@
+#!/bin/sh
+# Apply the STA SSID / band / BSSID / DHCP hostname and management AP.
+# With band_isolation=1 the management AP is kept on the opposite band of the STA:
+#   2.4G STA -> 5G AP, 5G STA -> 2.4G AP.
+# Each radio runs only one role (AP or STA), never AP+STA together.
+
+set -e
+LOCK=/tmp/srun-sta-applying
+touch "$LOCK"
+trap 'rm -f "$LOCK"' EXIT INT TERM
+
+. /lib/functions.sh
+
+config_load srun-autologin
+config_get ssid settings sta_ssid "GDOU.NET"
+config_get band settings sta_band "2.4g"
+config_get bssid settings sta_bssid ""
+config_get_bool isolation settings band_isolation 0
+config_get hostname settings dhcp_hostname ""
+config_get ap_ssid settings ap_ssid "我是奶娃"
+config_get ap_key settings ap_key "password"
+config_get ap_enc settings ap_encryption "psk2"
+config_get_bool ap_hidden settings ap_hidden 0
+[ -n "$ap_ssid" ] || ap_ssid="我是奶娃"
+[ -n "$ap_enc" ] || ap_enc="psk2"
+if [ "$ap_enc" != "none" ] && [ -z "$ap_key" ]; then
+	ap_key="password"
+fi
+
+# Log out the current STA session before moving to the other band. The portal
+# counts the router as one device; without this the new band's login can be
+# seen as an extra device and skipped or extruded.
+free_current_session() {
+	olddev=$(uci -q get network.wwan.ifname || true)
+	[ -n "$olddev" ] || return 0
+	portal=$(uci -q get srun-autologin.settings.portal || true)
+	[ -n "$portal" ] || portal=10.129.1.1
+	info=$(curl -s --max-time 5 --interface "$olddev" \
+		"http://$portal/cgi-bin/rad_user_info?callback=cb" 2>/dev/null || true)
+	user=$(printf '%s' "$info" | sed -n 's/.*"user_name":"\([^"]*\)".*/\1/p')
+	ip=$(printf '%s' "$info" | sed -n 's/.*"online_ip":"\([^"]*\)".*/\1/p')
+	[ -n "$user" ] && [ -n "$ip" ] || return 0
+	t=$(date +%s)
+	if command -v sha1sum >/dev/null 2>&1; then
+		sign=$(printf '%s' "${t}${user}${ip}1${t}" | sha1sum | cut -d' ' -f1)
+	else
+		sign=$(printf '%s' "${t}${user}${ip}1${t}" | openssl dgst -sha1 2>/dev/null | sed 's/.*= //')
+	fi
+	logger -t srun-sta "logout old session user=$user ip=$ip"
+	resp=$(curl -s --max-time 5 --interface "$olddev" \
+		"http://$portal/cgi-bin/rad_user_dm?callback=cb&ip=$ip&username=$user&time=$t&unbind=1&sign=$sign" \
+		2>/dev/null || true)
+	logger -t srun-sta "logout response: ${resp:-none}"
+	sleep 1
+}
+
+# The scan list stores "band|ssid|bssid"; it wins over the separate fields.
+consume_bssid_band=0
+case "$bssid" in
+	*"|"*)
+		band=${bssid%%|*}
+		rest=${bssid#*|}
+		ssid=${rest%%|*}
+		bssid=${rest#*|}
+		consume_bssid_band=1
+		;;
+esac
+
+case "$band" in
+	5g|5G) band=5g; dev=wifi0 ;;
+	*)     band=2.4g; dev=wifi1 ;;
+esac
+
+# Keep the saved band/SSID in sync with the BSSID's encoded band/SSID, so the
+# page rescans the correct band next time and the helper/page cannot disagree.
+if [ "$consume_bssid_band" = "1" ]; then
+	uci set srun-autologin.settings.sta_band="$band"
+	uci set srun-autologin.settings.sta_ssid="$ssid"
+	uci commit srun-autologin
+fi
+
+if [ -n "$bssid" ]; then
+	echo "$bssid" | grep -qiE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || {
+		logger -t srun-sta "invalid bssid: $bssid"
+		exit 1
+	}
+fi
+
+if [ "$isolation" != "1" ] && [ "$band" = "5g" ]; then
+	logger -t srun-sta "5G STA requires AP role switch (band_isolation=1)"
+	exit 1
+fi
+
+logger -t srun-sta "apply band=$band ssid=$ssid bssid=${bssid:-auto} isolation=$isolation hostname=${hostname:-system}"
+
+# Free the old band's device slot before the STA moves to the other radio.
+old_sta_dev=$(uci -q get wireless.sta.device || true)
+if [ -n "$old_sta_dev" ] && [ "$old_sta_dev" != "$dev" ]; then
+	free_current_session
+fi
+
+if [ -n "$hostname" ]; then
+	uci set network.wwan.hostname="$hostname"
+	uci set network.wan.hostname="$hostname"
+fi
+
+uci set network.wwan=interface
+uci set network.wwan.proto='dhcp'
+uci set network.wwan.metric='20'
+# Clear the disabled flag left by the 1.0.5-1.0.7 experiments; otherwise
+# ifup wwan does nothing even after the STA is enabled.
+uci -q delete network.wwan.disabled 2>/dev/null || true
+uci commit network
+
+uci set wireless.sta=wifi-iface
+uci set wireless.sta.device="$dev"
+# QCA auto-names the STA vif ath1, which collides with the 2.4G AP in 5G mode.
+uci set wireless.sta.ifname='ath2'
+uci set wireless.sta.mode='sta'
+uci set wireless.sta.ssid="$ssid"
+uci set wireless.sta.encryption='none'
+uci set wireless.sta.network='wwan'
+# Clear the disabled flag left by the 1.0.5-1.0.7 experiments; otherwise the
+# STA stays down even after saving the wireless page.
+uci set wireless.sta.disabled='0'
+if [ -n "$bssid" ]; then
+	uci set wireless.sta.bssid="$bssid"
+else
+	uci delete wireless.sta.bssid 2>/dev/null || true
+fi
+
+find_ap5_section() {
+	ap5_section=""
+	if uci -q get wireless.ap5 >/dev/null 2>&1; then
+		ap5_section="wireless.ap5"
+	else
+		for s in $(uci show wireless | sed -n 's/^\(wireless\.@wifi-iface\[[0-9]*\]\)=wifi-iface$/\1/p'); do
+			if [ "$(uci -q get "$s.device")" = "wifi0" ] && [ "$(uci -q get "$s.mode")" = "ap" ]; then
+				ap5_section="$s"
+				break
+			fi
+		done
+	fi
+	if [ -z "$ap5_section" ]; then
+		ap5_section="wireless.ap5"
+		uci set wireless.ap5=wifi-iface
+		uci set wireless.ap5.device='wifi0'
+		uci set wireless.ap5.mode='ap'
+		uci set wireless.ap5.ssid="$ap_ssid"
+		uci set wireless.ap5.encryption="$ap_enc"
+		if [ "$ap_enc" = "none" ]; then
+			uci -q delete wireless.ap5.key 2>/dev/null || true
+		else
+			uci set wireless.ap5.key="$ap_key"
+		fi
+		uci set wireless.ap5.hidden="$ap_hidden"
+		uci set wireless.ap5.network='lan'
+	fi
+}
+
+apply_ap_identity() {
+	ap_net=$(uci -q get "$ap5_section.network" || true)
+	[ -n "$ap_net" ] || ap_net="lan"
+	uci set "$ap5_section.ssid"="$ap_ssid"
+	uci set "$ap5_section.encryption"="$ap_enc"
+	uci set "$ap5_section.hidden"="$ap_hidden"
+	if [ "$ap_enc" = "none" ]; then
+		uci -q delete "$ap5_section.key" 2>/dev/null || true
+	else
+		uci set "$ap5_section.key"="$ap_key"
+	fi
+}
+
+if [ "$isolation" = "1" ]; then
+	find_ap5_section
+	apply_ap_identity
+
+	# The 2.4G AP is a mirror of the management AP on wifi1. It is only
+	# enabled in 5G STA mode; in 2.4G STA mode it stays down so wifi1 runs
+	# STA only.
+	uci set wireless.ap24=wifi-iface
+	uci set wireless.ap24.device='wifi1'
+	uci set wireless.ap24.mode='ap'
+	uci set wireless.ap24.ssid="$ap_ssid"
+	uci set wireless.ap24.encryption="$ap_enc"
+	uci set wireless.ap24.hidden="$ap_hidden"
+	if [ "$ap_enc" = "none" ]; then
+		uci -q delete wireless.ap24.key 2>/dev/null || true
+	else
+		uci set wireless.ap24.key="$ap_key"
+	fi
+	uci set wireless.ap24.network="$ap_net"
+
+	ap5_was_disabled=$(uci -q get "$ap5_section.disabled" || true)
+	if [ "$band" = "5g" ]; then
+		# 5G STA + 2.4G AP
+		uci set "$ap5_section.disabled"='1'
+		uci set wireless.ap24.disabled='0'
+	else
+		# 2.4G STA + 5G AP
+		uci set "$ap5_section.disabled"='0'
+		uci set wireless.ap24.disabled='1'
+	fi
+
+	# Both radios stay enabled; each one runs only one role.
+	uci set wireless.wifi0.disabled='0'
+	uci set wireless.wifi1.disabled='0'
+else
+	# band_isolation=0: restore the original layout, 5G AP + 2.4G STA only.
+	find_ap5_section
+	apply_ap_identity
+	uci set "$ap5_section.disabled"='0'
+	if uci -q get wireless.ap24 >/dev/null 2>&1; then
+		uci set wireless.ap24.disabled='1'
+	fi
+	uci set wireless.wifi0.disabled='0'
+	uci set wireless.wifi1.disabled='0'
+fi
+
+uci commit wireless
+
+if [ "$isolation" = "1" ]; then
+	if [ "$band" = "5g" ]; then
+		# Bring up the 2.4G AP first; then the 5G STA (5G AP drops last).
+		wifi up wifi1 >/dev/null 2>&1 || true
+		wifi up wifi0 >/dev/null 2>&1 || true
+	else
+		# Re-enable the 5G AP only if the previous mode had it down;
+		# otherwise leave wifi0 alone so the phone stays connected.
+		if [ "$ap5_was_disabled" = "1" ]; then
+			wifi up wifi0 >/dev/null 2>&1 || true
+		fi
+		wifi up wifi1 >/dev/null 2>&1 || true
+	fi
+else
+	# Restore: bring up the 5G AP first, then the 2.4G STA.
+	wifi up wifi0 >/dev/null 2>&1 || true
+	wifi up wifi1 >/dev/null 2>&1 || true
+fi
+sleep 5
+rm -f "$LOCK"
+
+netdev=""
+i=0
+while [ $i -lt 45 ]; do
+	for ifc in $(iw dev 2>/dev/null | awk '$1 == "Interface" { print $2 }'); do
+		if iw dev "$ifc" link 2>/dev/null | grep -qF "SSID: $ssid"; then
+			netdev="$ifc"
+			break
+		fi
+	done
+	[ -n "$netdev" ] && break
+	sleep 1
+	i=$((i+1))
+done
+
+if [ -z "$netdev" ]; then
+	logger -t srun-sta "no managed netdev for ssid=$ssid"
+	exit 1
+fi
+
+uci set network.wwan.ifname="$netdev"
+uci commit network
+ifup wwan >/dev/null 2>&1 || true
+
+addr=""
+i=0
+while [ $i -lt 20 ]; do
+	addr=$(ip -4 addr show dev "$netdev" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -1)
+	[ -n "$addr" ] && break
+	sleep 1
+	i=$((i+1))
+done
+
+logger -t srun-sta "netdev=$netdev ip=${addr:-none}"
+[ -n "$addr" ] || exit 1

@@ -1,0 +1,83 @@
+#!/bin/sh
+# Enable/disable the Wi-Fi STA uplink without touching the management AP or
+# the LAN bridge. With band_isolation=1 the AP is always on the opposite
+# radio, so only the STA radio is touched here.
+# Usage: srun-sta-switch on|off
+set -e
+
+. /lib/functions.sh
+
+config_load srun-autologin
+config_get portal settings portal "10.129.1.1"
+config_get band settings sta_band "2.4g"
+case "$band" in
+	5g|5G) rdev=wifi0 ;;
+	*)     rdev=wifi1 ;;
+esac
+
+sta_linked() {
+	ssid=$(uci -q get wireless.sta.ssid)
+	[ -n "$ssid" ] || return 1
+	for ifc in $(iw dev 2>/dev/null | awk '$1 == "Interface" { print $2 }'); do
+		if iw dev "$ifc" link 2>/dev/null | grep -qF "SSID: $ssid"; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+logout_sta() {
+	dev=$(uci -q get network.wwan.ifname || true)
+	[ -n "$dev" ] || return 0
+	info=$(curl -s --max-time 5 --interface "$dev" \
+		"http://$portal/cgi-bin/rad_user_info?callback=cb" 2>/dev/null || true)
+	user=$(printf '%s' "$info" | sed -n 's/.*"user_name":"\([^"]*\)".*/\1/p')
+	ip=$(printf '%s' "$info" | sed -n 's/.*"online_ip":"\([^"]*\)".*/\1/p')
+	[ -n "$user" ] && [ -n "$ip" ] || return 0
+	t=$(date +%s)
+	if command -v sha1sum >/dev/null 2>&1; then
+		sign=$(printf '%s' "${t}${user}${ip}1${t}" | sha1sum | cut -d' ' -f1)
+	else
+		sign=$(printf '%s' "${t}${user}${ip}1${t}" | openssl dgst -sha1 2>/dev/null | sed 's/.*= //')
+	fi
+	logger -t srun-sta "logout $user ip=$ip dev=$dev"
+	curl -s --max-time 5 --interface "$dev" \
+		"http://$portal/cgi-bin/rad_user_dm?callback=cb&ip=$ip&username=$user&time=$t&unbind=1&sign=$sign" \
+		2>/dev/null || true
+}
+
+case "$1" in
+off)
+	logout_sta
+	if [ "$(uci -q get wireless.sta.disabled)" != "1" ]; then
+		uci set wireless.sta.disabled='1'
+		uci commit wireless
+	fi
+	ifdown wwan >/dev/null 2>&1 || true
+	wifi down "$rdev" >/dev/null 2>&1 || true
+	;;
+on)
+	if [ "$(uci -q get wireless.sta.disabled)" != "1" ]; then
+		if sta_linked; then
+			ifup wwan >/dev/null 2>&1 || true
+			exit 0
+		fi
+	fi
+	uci set wireless.sta.disabled='0'
+	uci commit wireless
+	wifi up "$rdev" >/dev/null 2>&1 || true
+	i=0
+	while [ "$i" -lt 30 ]; do
+		if sta_linked; then
+			break
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	ifup wwan >/dev/null 2>&1 || true
+	;;
+*)
+	echo "usage: $0 on|off"
+	exit 1
+	;;
+esac

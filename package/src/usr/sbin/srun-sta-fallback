@@ -1,0 +1,98 @@
+#!/bin/sh
+# If a specific BSSID is locked and becomes unavailable, optionally fall back
+# to another AP with the same SSID on the same band.
+# Controlled by srun-autologin.settings.fallback_same_ssid.
+
+. /lib/functions.sh
+
+LOCK=/tmp/srun-sta-applying
+FAILCOUNT=/tmp/srun-sta-failcount
+THRESHOLD=2
+
+while true; do
+	if [ -f "$LOCK" ]; then
+		sleep 5
+		continue
+	fi
+
+	config_load srun-autologin
+	config_get ssid settings sta_ssid "GDOU.NET"
+	config_get band settings sta_band "2.4g"
+	config_get_bool fallback settings fallback_same_ssid 1
+
+	live_bssid=$(uci -q get wireless.sta.bssid)
+	if [ -z "$live_bssid" ] || [ "$fallback" != "1" ]; then
+		rm -f "$FAILCOUNT"
+		sleep 10
+		continue
+	fi
+
+	# A deliberately disabled STA is not a BSSID failure; don't clear the lock.
+	if [ "$(uci -q get wireless.sta.disabled)" = "1" ]; then
+		rm -f "$FAILCOUNT"
+		sleep 10
+		continue
+	fi
+
+	dev=""
+	for ifc in $(iw dev 2>/dev/null | awk '$1 == "Interface" { print $2 }'); do
+		if iw dev "$ifc" link 2>/dev/null | grep -qF "SSID: $ssid"; then
+			dev="$ifc"
+			break
+		fi
+	done
+
+	cur=""
+	if [ -n "$dev" ]; then
+		cur=$(iw dev "$dev" link 2>/dev/null |
+			sed -n 's/^Connected to \([0-9A-Fa-f:]*\).*/\1/p' |
+			tr 'A-F' 'a-f')
+	fi
+	target=$(echo "$live_bssid" | tr 'A-F' 'a-f')
+
+	if [ "$cur" = "$target" ]; then
+		rm -f "$FAILCOUNT"
+		sleep 10
+		continue
+	fi
+
+	n=0
+	[ -f "$FAILCOUNT" ] && n=$(cat "$FAILCOUNT")
+	n=$((n + 1))
+	echo "$n" > "$FAILCOUNT"
+	logger -t srun-sta-fallback "locked AP $target not connected (current=${cur:-none}, count=$n)"
+
+	if [ "$n" -ge "$THRESHOLD" ]; then
+		logger -t srun-sta-fallback "fallback to same SSID $ssid (band=$band)"
+		uci delete wireless.sta.bssid 2>/dev/null || true
+		uci commit wireless
+		# Keep the plugin setting in sync; otherwise the page still shows the
+		# old BSSID and the next "保存&应用" would lock it again.
+		uci set srun-autologin.settings.sta_bssid=''
+		uci commit srun-autologin
+		rm -f "$FAILCOUNT"
+
+		if [ -z "$cur" ]; then
+			case "$band" in
+				5g|5G) rdev=wifi0 ;;
+				*)     rdev=wifi1 ;;
+			esac
+			wifi up "$rdev" >/dev/null 2>&1 || true
+			sleep 2
+			ndev=""
+			for ifc in $(iw dev 2>/dev/null | awk '$1 == "Interface" { print $2 }'); do
+				if iw dev "$ifc" link 2>/dev/null | grep -qF "SSID: $ssid"; then
+					ndev="$ifc"
+					break
+				fi
+			done
+			if [ -n "$ndev" ]; then
+				uci set network.wwan.ifname="$ndev"
+				uci commit network
+				ifup wwan >/dev/null 2>&1 || true
+			fi
+		fi
+	fi
+
+	sleep 10
+done
