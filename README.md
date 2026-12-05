@@ -140,3 +140,141 @@ package/
 ## License
 
 MIT
+
+**EN VERSION**
+
+English translation of the file (commands, paths, identifiers, and the default SSID `我是奶娃` are kept unchanged):
+
+---
+
+srun-autologin  
+Guangdong Ocean University GDOU.NET / Haida Campus Network auto-login plugin, suitable for OpenWrt / iStoreOS. Implemented purely in Lua + shell, with no binary dependencies, and includes a LuCI visual configuration interface.
+
+Only for authorized campus network accounts. Please comply with the school’s network usage regulations. The repository contains no real accounts, passwords, or student IDs.
+
+## Features
+
+- Dual uplink: choose either wired WAN or Wi-Fi STA; supports strict mode; authentication requests are bound to the selected uplink interface.
+- Clean switching: when switching to wired WAN, first log out of the STA campus network session and disable STA, turning off only the radio where STA resides; the management AP and LAN are unaffected.
+- Dual protocol: standard SRUN (`get_challenge + HMAC-MD5 + SRBX1/XXTEA + SHA1 chksum`) and Cisco/Ruckus form portal.
+- Device count pre-check: query the account’s online device count before login; automatically abort the connection and avoid kicking out existing devices.
+- Status diagnostics: the current status directly distinguishes “no available uplink / devices full / login failed / portal unreachable”, and lists the device count for each account.
+- Multi-account: theoretically supports multiple accounts; you can subscribe to several broadband accounts.
+- Dual-band switching:
+  - 2.4G mode = 2.4G STA + 5G management AP
+  - 5G mode = 5G STA + 2.4G management AP
+  - The management AP is always on the other band from STA, avoiding AP+STA on the same radio.
+  - Before switching bands, automatically log out of the old band session to release the device quota.
+  - Switching the band dropdown automatically reloads the page and rescans that band, so the BSSID list will not mix in BSSIDs from the other band.
+- Configurable management AP: SSID / password / encryption method / hidden; default `我是奶娃` / `password`.
+  - That is, the AP defined in dual-band switching; the original AP configuration will be replaced.
+- BSSID specification + fallback: can lock to a specific AP; when the lock fails, automatically switch to another AP with the same SSID (the switch can be turned off).
+- DHCP device name: can customize the advertised device name, e.g. `APPLE 16`.
+- LuCI page: Services / Campus Network Auto Login.
+
+## Supported Environments
+
+- iStoreOS 24.5 / OpenWrt 19.07 ~ 23.05 (`opkg`)
+- Tested real device: JDCloud AX1800 Pro (IPQ6018, aarch64, QWRT)
+- 2.4G STA + 5G AP and 5G STA + 2.4G AP have both been verified on real hardware.
+- 2.4G ↔ 5G bidirectional switching, reboot recovery, and account device count scenarios have all been verified.
+
+## Installation
+
+### Method A: iStore manual installation (iStoreOS)
+
+- Left sidebar iStore → Settings/My → Manual install
+- Select `srun-autologin_1.0.20_all.ipk` → Install
+- After installation, run in TTYD / SSH:
+
+```sh
+/etc/init.d/srun-autologin enable
+/etc/init.d/srun-autologin restart
+rm -f /tmp/luci-indexcache
+rm -rf /tmp/luci-modulecache
+```
+
+### Method B: TTYD / SSH
+
+```sh
+opkg install --force-reinstall /tmp/srun-autologin_1.0.20_all.ipk
+/etc/init.d/srun-autologin enable
+/etc/init.d/srun-autologin restart
+rm -f /tmp/luci-indexcache
+rm -rf /tmp/luci-modulecache
+```
+
+### Method C: One-click script
+
+```sh
+sh /tmp/install-srun-autologin.sh
+```
+
+## Configuration
+
+Open Services / Campus Network Auto Login:
+
+- Account: add student ID/password;
+- Uplink selection: wired WAN / Wi-Fi STA / auto
+- Strict either-or: enabled by default; at startup, prioritize the selected uplink. If it has no IP, first connect using the other usable uplink, then lock; it will not switch back and forth. After locking, if it briefly goes offline, wait up to 60 seconds for recovery first.
+- SSID: `GDOU.NET` / Haida Campus Network
+- Band mode: 2.4G STA + 5G AP / 5G STA + 2.4G AP
+- Specify AP (BSSID): automatic, or select from the scan list of the current band;
+  - Switching the band dropdown automatically reloads the page and rescans that band. The list will not mix in BSSIDs from the other band.
+  - BSSID fallback: enabled by default; after the locked AP is continuously unavailable for about 20 seconds, switch to another AP with the same SSID.
+- Management AP: SSID / password / encryption / hidden; default `我是奶娃` / `password`; it is recommended to change the password.
+- DHCP device name: e.g. `APPLE 16`
+- Click “Save & Apply” (the radio will switch and the plugin will restart only after UCI is committed).
+- “Current Status” at the top of the page will provide status hints.
+- After switching bands, the management AP will move to the other band from STA. You need to reconnect to the new `我是奶娃` (or your customized SSID).
+
+## Build
+
+```sh
+python3 package/build_ipk.py
+```
+
+The output is by default written outside the repository to `../dist/` (it will not be generated inside `publish/`; can be overridden with `SRUN_DIST`):
+
+```text
+../dist/srun-autologin_1.0.20_all.ipk
+```
+
+The share package (zip + one-click script) is generated locally by the maintainer and is not built in this repository.
+
+Dependencies: `curl`, `openssl-util`, `lua`, `luci-lib-jsonc`, `luci-base`, `iwinfo`.
+
+## Directory Structure
+
+```text
+package/
+  Makefile
+  build_ipk.py          # Build ipk without SDK
+  src/
+    etc/config/srun-autologin
+    etc/init.d/srun-autologin
+    usr/lib/srun-autologin/main.lua
+    usr/lib/srun-autologin/xtea.lua
+    usr/lib/lua/luci/controller/srun_autologin.lua
+    usr/lib/lua/luci/model/cbi/srun_autologin.lua
+    usr/sbin/srun-autologin
+    usr/sbin/srun-sta-apply
+    usr/sbin/srun-sta-fallback
+    usr/sbin/srun-sta-switch
+```
+
+## Protocol Notes
+
+- Portal discovery: capture `ac_id` via HTTP redirect; compatible with `index_N.html` / Cisco / SRUN.
+- SRUN: `/cgi-bin/get_challenge` obtains a token; `/cgi-bin/srun_portal` submits HMAC-MD5, SRBX1 (XXTEA + custom base64), and SHA1 chksum.
+- Device count: `online_device_total` / `online_device_detail` from `/cgi-bin/rad_user_info`.
+- Logout: `unbind=1` from `/cgi-bin/rad_user_dm`; signature `sha1(time+username+ip+"1"+time)`.
+- Ruckus: POST `/SubscriberPortal/hotspotlogin` form.
+
+## Disclaimer
+
+This project is only for learning and automation use with authorized accounts. Please comply with the school’s network management regulations. Do not use it for bypassing billing, sharing accounts, or other violations. The consequences caused by using this project are borne by the user.
+
+## License
+
+MIT
