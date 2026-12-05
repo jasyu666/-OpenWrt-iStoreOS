@@ -1,0 +1,15 @@
+# 路由器配置
+local/
+dist/
+*.ipk
+*.zip
+*.b64
+
+# 本地测试与凭据
+probe/askpass.bat
+probe/askpass.txt
+**/askpass.bat
+
+# Python
+__pycache__/
+*.pyc
